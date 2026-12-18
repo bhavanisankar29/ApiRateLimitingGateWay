@@ -5,7 +5,7 @@ import org.springframework.stereotype.Service;
 @Service
 public interface RateLimiterService {
 
-    public boolean isAllowed(String clientId);
+    public RateLimitResult checkRateLimit(String clientId);
 
     public long getCapacity(String clientId);
 

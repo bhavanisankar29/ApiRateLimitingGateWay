@@ -43,14 +43,14 @@ public class TokenBucketRateLimiterFilter extends AbstractGatewayFilterFactory<T
             String clientId = getClientId(request);
 
             // Wrap blocking Redis call in bounded elastic scheduler
-            return Mono.fromCallable(() -> rateLimiterService.isAllowed(clientId))
+            return Mono.fromCallable(() -> rateLimiterService.checkRateLimit(clientId))
                     .subscribeOn(Schedulers.boundedElastic())
-                    .flatMap(allowed -> {
-                        if (!allowed) {
+                    .flatMap(result -> {
+                        if (!result.allowed()) {
                             response.setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
                             response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
                             response.getHeaders().add("Retry-After", "1");
-                            addRateLimitHeaders(response, clientId);
+                            addRateLimitHeaders(response, clientId, result.remainingTokens());
 
                             String errorBody = String.format(
                                     "{\"error\":\"Rate limit exceeded\",\"clientId\":\"%s\",\"retryAfter\":1}",
@@ -63,19 +63,19 @@ public class TokenBucketRateLimiterFilter extends AbstractGatewayFilterFactory<T
                         }
 
                         return chain.filter(exchange).then(Mono.fromRunnable(() -> {
-                            addRateLimitHeaders(response, clientId);
+                            addRateLimitHeaders(response, clientId, result.remainingTokens());
                         }));
                     });
         };
     }
 
     // Function to add the Headers to the response
-    private void addRateLimitHeaders(ServerHttpResponse response, String clientId){
+    private void addRateLimitHeaders(ServerHttpResponse response, String clientId, long remainingTokens) {
         try {
             response.getHeaders().add("X-RateLimit-Limit",
                     String.valueOf(rateLimiterService.getCapacity(clientId)));
             response.getHeaders().add("X-RateLimit-Remaining",
-                    String.valueOf(rateLimiterService.getAvailableTokens(clientId)));
+                    String.valueOf(remainingTokens));
         } catch (Exception e) {
             log.warn("Could not add rate limit headers for client {}: {}", clientId, e.getMessage());
         }

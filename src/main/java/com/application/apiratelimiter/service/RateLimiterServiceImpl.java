@@ -98,7 +98,7 @@ public class RateLimiterServiceImpl implements RateLimiterService {
 
     // Method to check if the request is allowed based on the IP address of the client.
     @Override
-    public boolean isAllowed(String clientId) {
+    public RateLimitResult checkRateLimit(String clientId) {
         String tokenKey = TOKENS_KEY_PREFIX + clientId;
         String lastRefillKey = LAST_REFILL_KEY_PREFIX + clientId;
 
@@ -113,11 +113,11 @@ public class RateLimiterServiceImpl implements RateLimiterService {
                     String.valueOf(System.currentTimeMillis())
             );
 
-            return result.get(0) == 1;
+            return new RateLimitResult(result.get(0) == 1, result.get(1));
         } catch (JedisException e) {
             log.error("Redis error during rate limit check for client {}: {}", clientId, e.getMessage());
             // Fail open: allow request if Redis is unavailable
-            return true;
+            return new RateLimitResult(true, properties.getCapacity());
         }
     }
 

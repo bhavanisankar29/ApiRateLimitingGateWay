@@ -1,207 +1,99 @@
 # API Rate Limiter
 
-This project is a Spring Cloud Gateway application that applies Redis-backed token bucket rate limiting to all requests routed through `/api/**`.
+A Spring Cloud Gateway application that limits requests per client IP using a Redis-backed token bucket. It protects routes under `/api/**` and forwards allowed requests to a configurable backend.
 
-The gateway listens on port `8080` and forwards matching traffic to a backend server configured by `rate-limiter.api-server-url`. A small mock backend is included in this repository as `simpleServer.py`, which runs on port `8081` by default.
+## How it works
 
-## What It Does
+1. The gateway identifies the client by checking the first address in `X-Forwarded-For`, falling back to the remote IP address.
+2. A Redis Lua script refills the client's bucket and consumes a token if one is available. These operations run atomically, so gateway instances connected to the same Redis server share the client's quota.
+3. The script returns both the decision and the remaining token count. The gateway uses that count for the response headers without a second Redis lookup.
+4. For an allowed request, the gateway strips the `/api` prefix and forwards the request. For example, `/api/test` becomes `/test` on the backend. An empty bucket produces `429 Too Many Requests` without contacting the backend.
 
-- Applies token bucket rate limiting per client IP.
-- Stores token state in Redis so rate limiting works across multiple gateway instances.
-- Uses `X-Forwarded-For` when present to identify the client.
-- Exposes status and health endpoints for local testing.
-- Proxies `/api/**` traffic to the configured backend after stripping the `/api` prefix.
+The gateway trusts the first address in `X-Forwarded-For` when it passes validation. For deployments behind a proxy, configure the proxy to overwrite client-supplied forwarding headers and restrict direct access to the gateway.
 
-## Stack
+## Run locally
 
-- Java 21
-- Spring Boot 3.2.0
-- Spring Cloud Gateway 2023.0.0
-- Redis with Jedis
-- Gradle Wrapper
-- Lombok
-
-## Prerequisites
-
-- Java 21
-- Redis running on `localhost:6379`, or equivalent config overrides
-- Bash if you want to run `quickTest.sh`
-
-## Configuration
-
-Current defaults from `src/main/resources/application.properties`:
-
-```properties
-spring.application.name=ApiRateLimiter
-server.port=8080
-
-spring.cloud.gateway.discovery.locator.enabled=true
-
-spring.data.redis.host=localhost
-spring.data.redis.port=6379
-spring.data.redis.timeout=2000
-
-rate-limiter.capacity=10
-rate-limiter.refill-rate=1
-rate-limiter.api-server-url=http://localhost:8081
-rate-limiter.timeout=5000
-```
-
-### Property Reference
-
-| Property | Default | Meaning |
-|----------|---------|---------|
-| `server.port` | `8080` | Gateway HTTP port |
-| `spring.data.redis.host` | `localhost` | Redis host |
-| `spring.data.redis.port` | `6379` | Redis port |
-| `spring.data.redis.timeout` | `2000` | Redis timeout in milliseconds |
-| `rate-limiter.capacity` | `10` | Maximum tokens available per client bucket |
-| `rate-limiter.refill-rate` | `1` | Tokens added per second |
-| `rate-limiter.api-server-url` | `http://localhost:8081` | Upstream server that receives routed `/api/**` traffic |
-| `rate-limiter.timeout` | `5000` | Reserved timeout property currently kept in config |
-
-## Project Workflow
-
-This is the request flow for traffic that enters the gateway through `/api/**`:
-
-1. A client sends a request to the gateway on port `8080`.
-2. Spring Cloud Gateway matches the request against the route configured in `GatewayConfig`.
-3. The route applies the `TokenBucketRateLimiterFilter` before forwarding the request.
-4. The filter determines the client ID, using `X-Forwarded-For` first and the remote IP as a fallback.
-5. The filter calls `RateLimiterService` to check whether the client is allowed to consume a token.
-6. `RateLimiterServiceImpl` executes a Redis Lua script so token refill and token consumption happen atomically.
-7. If a token is available, the request continues through the gateway and is forwarded to the upstream server configured by `rate-limiter.api-server-url`.
-8. If no token is available, the gateway stops the request and returns `429 Too Many Requests` with rate-limit metadata.
-9. For allowed requests, the gateway adds rate-limit headers to the response before returning the upstream response to the client.
-
-## Local Run
+Use Java 21 and the included Gradle Wrapper. The commands below use Docker for Redis and the Nginx mock backend. Run them from the repository root. If a compatible service is already running on either port, skip its startup command.
 
 ### 1. Start Redis
 
-Using Docker:
-
-```bash
-docker run --name api-rate-limiter-redis -p 6379:6379 redis:latest
+```sh
+docker run -d --name api-rate-limiter-redis -p 127.0.0.1:6379:6379 redis:latest
 ```
 
-Or start a local Redis instance however you normally run it.
+### 2. Start the Nginx mock backend
 
-### 2. Start the mock backend
+The included [nginx.conf](nginx.conf) serves a fixed JSON response at `/test`. The following command works in PowerShell and Bash.
 
-The repository includes a simple Python server for local routing tests:
-
-```bash
-python simpleServer.py
+```sh
+docker run -d --name api-rate-limiter-nginx -p 127.0.0.1:8081:80 -v "${PWD}/nginx.conf:/etc/nginx/nginx.conf:ro" nginx:alpine
 ```
 
-That server responds on `http://localhost:8081` and returns JSON for any HTTP method.
+For a simple routing check, you can run `python simpleServer.py` instead. Both backends use port `8081`, so run only one at a time.
 
 ### 3. Start the gateway
 
-On macOS or Linux:
+| Task | Windows PowerShell | macOS or Linux |
+| --- | --- | --- |
+| Run | `.\gradlew.bat bootRun` | `./gradlew bootRun` |
+| Build | `.\gradlew.bat build` | `./gradlew build` |
+| Run application tests | `.\gradlew.bat test` | `./gradlew test` |
 
-```bash
-./gradlew bootRun
+### 4. Verify the request path
+
+Open a second terminal and make a request through the gateway. Use `curl.exe` in Windows PowerShell.
+
+```sh
+curl -i http://localhost:8080/api/test
 ```
 
-On Windows PowerShell:
+| Endpoint | Purpose |
+| --- | --- |
+| `GET http://localhost:8080/api/test` | Apply the rate limit and forward the request to the backend |
+| `GET http://localhost:8081/test` | Check the backend directly, bypassing the gateway |
+| `GET http://localhost:8080/gateway/health` | Check that the gateway responds |
+| `GET http://localhost:8080/gateway/rate-limit/status` | Read the client's bucket capacity and available tokens without consuming a token |
 
-```powershell
-.\gradlew.bat bootRun
-```
+## Rate limit behavior
 
-### 4. Build or test
+A new bucket starts full. Each allowed request consumes one token. The gateway returns `X-RateLimit-Limit` and `X-RateLimit-Remaining` to describe the bucket capacity and balance at the time of the decision.
 
-On macOS or Linux:
-
-```bash
-./gradlew build
-./gradlew test
-```
-
-On Windows PowerShell:
-
-```powershell
-.\gradlew.bat build
-.\gradlew.bat test
-```
-## Rate Limit Behavior
-
-The limiter uses a token bucket per client ID.
-
-- A new client starts with a full bucket.
-- Each allowed request consumes one token.
-- Tokens refill at `rate-limiter.refill-rate` per second.
-- If the bucket is empty, the gateway returns `429 Too Many Requests`.
-
-Default behavior with the current config:
-
-- Capacity: `10`
-- Refill rate: `1` token per second
-- Immediate burst: up to `10` requests for a new client
-
-When a request is blocked, the response body looks like this:
+When the bucket is empty, the gateway returns HTTP `429` with a `Retry-After` header and a JSON body like this one.
 
 ```json
 {
-    "error": "Rate limit exceeded",
-    "clientId": "127.0.0.1",
-    "retryAfter": 1
+  "error": "Rate limit exceeded",
+  "clientId": "127.0.0.1",
+  "retryAfter": 1
 }
 ```
 
-The gateway also adds these headers when it can resolve token state:
+**Redis failure behavior.** If a Redis operation throws a Jedis exception during a rate limit check, the gateway fails open and forwards the request without confirming the quota. The remaining-token header and failed status lookups fall back to the configured capacity.
 
-- `X-RateLimit-Limit`
-- `X-RateLimit-Remaining`
-- `Retry-After` on `429` responses
+## Configuration
 
-## Quick Test Script
+The application uses Java 21, Spring Boot 3.2.0, Spring Cloud Gateway (Spring Cloud 2023.0.0), Jedis and Lombok. See [application.properties](src/main/resources/application.properties) for the gateway settings.
 
-`quickTest.sh` exercises the gateway with a fixed client ID of `127.0.0.1`.
+| Property | Default | Purpose |
+| --- | --- | --- |
+| `server.port` | `8080` | Gateway HTTP port |
+| `rate-limiter.api-server-url` | `http://localhost:8081` | Backend for allowed requests |
+| `rate-limiter.capacity` | `10` | Maximum tokens per client |
+| `rate-limiter.refill-rate` | `1` | Tokens replenished per second |
+| `rate-limiter.timeout` | `5000` | Reserved setting, currently unused |
+| `spring.redis.host` | `localhost` | Custom Jedis pool host |
+| `spring.redis.port` | `6379` | Custom Jedis pool port |
+| `spring.redis.timeout` | `2000` | Jedis timeout in milliseconds |
 
-It does the following:
+The custom pool in [RedisProperties.java](src/main/java/com/application/apiratelimiter/config/RedisProperties.java) reads `spring.redis.*`. The `spring.data.redis.*` entries in `application.properties` do not configure that pool.
 
-1. Calls `/gateway/rate-limit/status` and prints the initial token count.
-2. Sends 20 requests to `/api/test` with the same `X-Forwarded-For` header.
-3. Prints how many requests were allowed versus blocked.
-4. Calls `/gateway/rate-limit/status` again and prints the final token count.
+## Testing
 
-Run it after Redis, the mock backend, and the gateway are already running:
+The gateway was tested with **Grafana k6**. The suite covered connectivity, token bucket correctness, direct backend performance, gateway overhead, forwarding throughput, concurrent users, rejection throughput and mixed traffic.
 
-```bash
-bash quickTest.sh
-```
+For the full test setup, the reasons for switching from Python to Nginx, and the results before and after the Redis Lua optimization, see [Gateway-benchmark.pdf](/Gateway-benchmark.pdf).
 
-If `jq` is installed, the script pretty-prints JSON. Without `jq`, it still runs and falls back to plain output parsing.
-
-## Failure Mode
-
-If Redis is unavailable during a rate-limit check, the service currently fails open and allows the request. Status reads fall back to reporting full capacity when Redis cannot be reached.
-
-## Project Layout
-
-```text
-src/main/java/com/application/apiratelimiter/
-├── ApiRateLimiterApplication.java
-├── config/
-│   ├── GatewayConfig.java
-│   ├── RateLimiterProperties.java
-│   └── RedisProperties.java
-├── controller/
-│   └── StatusController.java
-├── filter/
-│   └── TokenBucketRateLimiterFilter.java
-└── service/
-        ├── RateLimiterService.java
-        └── RateLimiterServiceImpl.java
-```
-
-Supporting files:
-
-- `src/main/resources/application.properties` for runtime configuration
-- `simpleServer.py` for a local mock server
-- `quickTest.sh` for an end-to-end manual test
+For a quick manual check, run `bash quickTest.sh` with Redis, the backend and the gateway running. The script uses curl to send requests from a fixed client identity and displays the bucket status before and after the requests. Install jq for formatted JSON output.
 
 ## Contributing
 
@@ -217,4 +109,4 @@ For behavior changes, include the reason for the change and the impact on rate l
 
 ## Author
 
-Bhavani Sankar Katta -  https://github.com/bhavanisankar29
+[Bhavani Sankar Katta](https://github.com/bhavanisankar29)
